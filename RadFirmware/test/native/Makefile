@@ -2,10 +2,12 @@ CXX ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -g
 
 SRCS = test_main.cpp test_sensor.cpp test_sequencer.cpp test_motion.cpp \
+       test_pulse.cpp \
        ../../src/CommandParser.cpp ../../src/Sequencer.cpp
 HDRS = ../../src/Command.h ../../src/LineAssembler.h ../../src/SyrenCodec.h \
        ../../src/CircularMath.h ../../src/SensorRing.h ../../src/Sequencer.h \
-       ../../src/MotionController.h ../../src/DisplaySleep.h rad_test.h
+       ../../src/MotionController.h ../../src/DisplaySleep.h ../../src/PulseTrain.h \
+       rad_test.h
 BIN = rad_tests
 
 .PHONY: test clean

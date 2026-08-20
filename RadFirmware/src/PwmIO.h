@@ -2,6 +2,7 @@
 #pragma once
 #ifdef ARDUINO
 
+#include "PulseTrain.h"
 #include "Settings.h"
 
 #include <Arduino.h>
@@ -25,38 +26,20 @@ class PwmIO {
         }
     }
 
-    // A real RC receiver repeats frames at ~50 Hz with near-identical widths
-    // frame to frame; require this many consecutive pulses at that cadence AND
-    // width-consistent before believing the input. A lone plausible-width
-    // pulse (floating pin + motor noise) must never read as stick input — it
-    // was cancelling sequences as phantom "manual override" — and a streak of
-    // 3 was still beaten by cadenced noise bursts during full-power drive
-    // (bench 2026-08-20 evening: [MAN] 23% with the transmitter off). Eight
-    // width-consistent frames is 160 ms — imperceptible on a real stick grab,
-    // ~1e-6 for random-width noise.
-    static constexpr uint8_t kMinPulseStreak = 8;
-    static constexpr uint32_t kMaxFrameGapMs = 40; // 50 Hz frames + margin
-    // Max width change between consecutive streak frames. A stick sweep moves
-    // ~10-60 us/frame; noise widths are random over the whole 500-2500 band.
-    // A genuine instant stick slam breaks the streak once and re-arms in
-    // kMinPulseStreak frames.
-    static constexpr uint16_t kMaxWidthStepUs = 150;
-
-    // Latest captured pulse width; 0 if none seen for staleWindowMs or the
-    // pulse train is too short to be a genuine transmitter.
-    uint16_t pulseUs(uint32_t now, uint32_t staleWindowMs = 100) const {
-        uint32_t last = fLastEdgeMs;
-        if (last == 0 || (now - last) > staleWindowMs)
-            return 0;
-        if (fStreak < kMinPulseStreak)
-            return 0; // lone blip, not a pulse train: fail neutral
-        return fPulseUs;
+    // Believed pulse width; 0 if none seen for staleWindowMs or the pulse
+    // stream has not established a genuine-transmitter train. The train/width
+    // policy (streak, isolated-outlier absorption, median output) lives in
+    // PulseTrain — the ISR only captures raw widths into a ring drained here,
+    // so the decision logic stays pure C++ and host-tested.
+    uint16_t pulseUs(uint32_t now, uint32_t staleWindowMs = 100) {
+        drain();
+        return fTrain.widthUs(now, staleWindowMs);
     }
 
     // Pulse mapped to -100..100 around neutral, deadband-gated, scaled by
     // #DPINPUTSPEED. 0 when neutral, inside the deadband, stale, or the
     // calibration is misordered (min >= max would wrap the deadband math).
-    int8_t manualPercent(uint32_t now) const {
+    int8_t manualPercent(uint32_t now) {
         uint16_t us = pulseUs(now);
         if (us == 0)
             return 0;
@@ -99,14 +82,33 @@ class PwmIO {
     // headers (Xtensa "l32r literal placed after use" link error).
     static void isr(void* arg);
 
+    // ISR -> loop capture ring (single producer / single consumer). 32 entries
+    // is ~640 ms of genuine 50 Hz frames — a loop stall (NVS commit, bulk dump)
+    // never overflows it. When it does fill (a noise storm can), the ISR drops
+    // the NEW sample: the resulting timestamp gap reads as a cadence break in
+    // PulseTrain and conservatively restarts the train.
+    static constexpr uint8_t kRingSize = 32; // power of two
+    struct Capture {
+        uint16_t widthUs;
+        uint32_t ms;
+    };
+
+    void drain() {
+        while (fRingTail != fRingHead) {
+            Capture c = fRing[fRingTail];
+            fRingTail = static_cast<uint8_t>((fRingTail + 1) % kRingSize);
+            fTrain.feed(c.widthUs, c.ms);
+        }
+    }
+
     RadSettings fSettings;
+    PulseTrain fTrain;
     int fInPin = -1;
     int fOutPin = -1;
     volatile uint32_t fRiseUs = 0;
-    volatile uint16_t fPulseUs = 0;
-    volatile uint32_t fLastEdgeMs = 0;
-    volatile uint32_t fPrevPulseMs = 0; // previous valid pulse (train spacing)
-    volatile uint8_t fStreak = 0;       // consecutive pulses at RC cadence
+    Capture fRing[kRingSize] = {};
+    volatile uint8_t fRingHead = 0; // ISR-owned
+    volatile uint8_t fRingTail = 0; // loop-owned
 };
 
 } // namespace rad

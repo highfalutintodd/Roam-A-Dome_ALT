@@ -383,3 +383,60 @@ culprit and magnitude either way.
 
 86 host tests green; both profiles compile (display 954567 B / compact
 947115 B). RaD reflash only — sensor ring untouched.
+
+## 2026-08-20 (afternoon log 2:32pm) — transmitter-ON session: the single-pulse hole
+
+Log `logs/rad_log_8_20_26_2-32pm.txt` (transmitter ON, user driving by remote,
+then sequences). Three reported issues, one firmware root cause found and fixed:
+
+**1. Phantom sequence cancel the user didn't perform.** `[MAN] -14% (PWM)` +
+`SEQUENCE CANCELLED (manual override)` fired mid-sequence during a `wire=-100`
+full-power move; `man` was already 0 on the next 250 ms debug sample (a <20 ms
+blip — every genuine grab in the log shows SUSTAINED man values: 24/32/41%).
+Root cause: with the transmitter ON, the receiver's genuine 50 Hz neutral
+stream keeps the D17 streak permanently established, and the filter then
+believed EVERY single pulse instantly. One motor-noise-shifted edge (≤150 µs,
+inside the width-step tolerance — -14% ≈ -70 µs) reads as stick for one
+staleness window and rung 2 cancels. The streak defense only ever covered the
+transmitter-OFF case.
+
+**2. The pre-monitor drive "stutter" — same hole, other direction.** A noise
+pulse landing >150 µs off the train reset the streak to 1, so manual read 0
+for ~8 frames + staleness ≈ 250 ms: motor cut mid-hold, then re-engaged —
+rhythmic "hit a point and pause". Not reproducible with the serial monitor
+because the Mac's USB ground quiets the PWM line (also why the earlier
+noise-class faults only show on bench). Position-correlation is expected:
+brush noise peaks at mechanical load spots.
+
+**Fix (both): PulseTrain.h — pure, host-tested filter; PwmIO ISR reduced to
+raw capture into an SPSC ring drained from loop().** Believed width is the
+MEDIAN of the last 5 accepted widths (no single/double lying pulse can
+surface); an isolated off-train width is absorbed (train kept — no dropout);
+two consecutive agreeing off-train widths = genuine slam, train continues at
+the new width (no re-arm gap, believed within ~100 ms); strikes closer than 4
+pulses apart = coherent interference → restart (alternating-width noise can't
+ride the absorption). D17 updated. 9 new regressions (95 total green):
+`pulse_single_shifted_width_cannot_fake_manual`,
+`pulse_single_far_outlier_does_not_drop_established_train`, slam/sweep/chaos/
+stale/cadence cases. Both profiles compile (display 955167 B / compact
+947751 B). RaD reflash only.
+
+**3. USB unplug killed the RaD (needed droid reboot) — NOT a firmware logic
+bug on current evidence.** The log ends at disconnect so it can't show the
+event, but the pinned core (3.3.4) HWCDC was audited: after unplug
+`usb_serial_jtag_is_connected()` goes false (SOF-based) and writes fall into a
+non-blocking drop path — the loop cannot be starved indefinitely by console
+output. Most likely the unplug transient (losing the Mac's ground/5 V
+mid-session) brownout-crashed or hung the S3; an S3 that resets with USB-JTAG
+persistence flags set can land in download mode and sit dead until a full
+power cycle — matching "had to reboot the droid". Next time it happens, note
+the LCD: screen still updating = RaD alive (look at the Syren path instead);
+screen frozen/blank = board hung/off (power event). Bench practice: power the
+RaD from the droid, and detach USB either before powering up or after powering
+down; a USB isolator would remove the class entirely.
+
+**Session otherwise clean:** no faults, sensor OK throughout, clean long parks
+(rej flat at 262°), and the ~195–210° trap-arc lie at rest correctly held out
+by the parked-hold (session ends parked at 205° with rej ticking 1/s — by
+design; the 2026-08-20 late-evening move-start fix owns the next move's
+anchor).
