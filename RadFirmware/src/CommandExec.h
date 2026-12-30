@@ -24,6 +24,7 @@ struct RuntimeStats {
     uint32_t meshRx = 0;
     uint32_t meshDropped = 0;
     uint32_t meshEstops = 0;
+    uint8_t meshChannel = 0; // radio channel now (follows a mesh move); 0 = mesh off
     bool debug = false; // #DPDEBUG — not persisted; off after every boot
 };
 

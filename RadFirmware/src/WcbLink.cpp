@@ -33,6 +33,16 @@ bool WcbLink::begin(const RadSettings& s, const char* fwVersion) {
     sClient->setMeshChannel(s.wcbChannel);
     sClient->setChecksum(s.wcbChecksum);
     sClient->setIdentity("Roam-A-Dome", fwVersion, nullptr, "dome,seq,pos");
+    // Before begin(): auto-join would register WCBs above the quantity and write
+    // them to flash from update() at any moment, motor running or not.
+    sClient->setAutoJoin(false);
+    // Channel sync: follow the mesh when it moves, never lead it, never wander
+    // off to search while anyone is in earshot (BEHAVIOR.md D19). Rank 255 is
+    // exactly that; the stranded-dome search is MeshStrayWatch, from update().
+    sClient->setChanSyncRank(255);
+    sClient->onChannelMove(&WcbLink::onChannelMove);
+    sClient->onTxStall(&WcbLink::onTxStall);
+    sClient->setTxWatchdog(true); // notices when the WCBs stop hearing the dome; restarts ESP-NOW
     if (!sClient->begin()) {
         Serial.println(F("[WCB] begin() failed — mesh disabled this boot"));
         return false;
@@ -62,15 +72,54 @@ void WcbLink::onCommand(uint8_t senderId, const char* command) {
 }
 
 void WcbLink::onStatus(uint8_t wcbId, bool online) {
-    // Informational only; printing from the RX task is tolerated by the core's
-    // thread-safe Serial, but keep it terse.
-    (void)wcbId;
-    (void)online;
+    // RX task: one bit per id, read by the stray watch on the main loop.
+    if (wcbId >= 32)
+        return;
+    uint32_t bit = 1u << wcbId;
+    gWcb.fOnline = online ? (gWcb.fOnline | bit) : (gWcb.fOnline & ~bit);
 }
 
-void WcbLink::update() {
-    if (fActive)
-        sClient->update();
+// Loop task (inside update()). The dome has no SoftAP and no STA, so returning
+// false lets the library switch the radio live: no restart, position kept.
+// The NVS write is deferred to the main loop until the dome is still.
+bool WcbLink::onChannelMove(uint8_t channel) {
+    Serial.printf("[WCB] the mesh is moving to channel %u: following (no restart)\n", channel);
+    gWcb.fMovedTo = channel;
+    return false;
+}
+
+void WcbLink::onTxStall(uint8_t level, uint32_t stalledMs) {
+    unsigned long s = static_cast<unsigned long>(stalledMs / 1000);
+    if (level == 0)
+        Serial.printf("[WCB] the WCBs hear the dome again (after %lu s)\n", s);
+    else if (level == 1)
+        Serial.printf("[WCB] the WCBs have not answered for %lu s: radio link restarted\n", s);
+    else
+        Serial.printf("[WCB] the WCBs have not answered for %lu s: restarting the link did not "
+                      "help; #DPRESTART may\n", s);
+}
+
+void WcbLink::update(uint32_t now, bool motorsIdle) {
+    if (!fActive)
+        return;
+    sClient->update();
+    if (fStray.tick(now, fOnline != 0, motorsIdle)) {
+        Serial.println(F("[WCB] no WCB heard for a while: looking for the mesh on the other "
+                         "channels (about 2 s)"));
+        sClient->chanSyncSearchNow();
+    }
+}
+
+bool WcbLink::takeMovedChannel(uint8_t& channel) {
+    if (fMovedTo == 0)
+        return false;
+    channel = fMovedTo;
+    fMovedTo = 0;
+    return true;
+}
+
+uint8_t WcbLink::channel() const {
+    return fActive ? sClient->currentChannel() : 0;
 }
 
 bool WcbLink::receive(RxLine& out) {

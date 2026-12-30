@@ -382,7 +382,27 @@ void loop() {
 #endif
 
     // Mesh ingress: commands queued by the WCB RX callback, drained here.
-    gWcb.update();
+    // "Still" = no move, no manual drive, no sequence: only then may a stranded
+    // dome go deaf for ~2 s to search, or write a followed channel to flash.
+    bool domeStill = !manualActive && !sSeq.active() &&
+                     sMotion.state() == MotionController::State::kIdle;
+    gWcb.update(now, domeStill);
+    {
+        // A channel move was followed live (BEHAVIOR.md D19): remember it so the
+        // next boot starts there. Held until the dome is still (flash write).
+        static uint8_t sChanToSave = 0;
+        uint8_t ch;
+        if (gWcb.takeMovedChannel(ch))
+            sChanToSave = ch;
+        if (sChanToSave != 0 && domeStill) {
+            if (sSettings.wcbChannel != sChanToSave) {
+                sSettings.wcbChannel = sChanToSave;
+                sStore.save(sSettings);
+                Serial.printf("[WCB] #DPWCBCH=%u saved (followed the mesh)\n", sChanToSave);
+            }
+            sChanToSave = 0;
+        }
+    }
     WcbLink::RxLine rx;
     while (gWcb.receive(rx)) {
         if (!sDedup.allow(rx.text, DedupFilter::kSourceMesh, now, sSettings.dedupMs))
@@ -393,6 +413,7 @@ void loop() {
     sStats.meshRx = gWcb.stats().rx;
     sStats.meshDropped = gWcb.stats().dropped;
     sStats.meshEstops = gWcb.stats().estops;
+    sStats.meshChannel = gWcb.channel();
 
     // --- arbitration ladder (BEHAVIOR.md §5) ----------------------------------
     // Rung 1: e-stop. Latched by ?STOP/&SABE,ESTOP; released by manual input or

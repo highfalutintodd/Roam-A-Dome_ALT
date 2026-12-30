@@ -219,7 +219,7 @@ jumps — useful for spotting a worn position sticker or a marginal cable.
 | `#DPWCBID<n>` | 1–19 | 4 | This board's WCB device ID. **Restart required.** |
 | `#DPWCBOCT<o2>,<o3>` | hex | 3C,4E | Mesh MAC octets. **Restart required.** |
 | `#DPWCBQTY<n>` | 1–19 | 3 | Number of WCBs in the fleet. **Restart required.** |
-| `#DPWCBCH<n>` | 1–13 | 1 | Mesh channel. **Restart required.** |
+| `#DPWCBCH<n>` | 1–13 | 1 | Mesh channel. **Restart required.** The dome also follows a mesh channel move made by the WCBs (7.1+) or by the periscope's `#PMESHMOVE`, live, and saves the new channel here by itself once the dome is still. It never starts a move. |
 | `#DPWCBCS<0\|1>` | | 1 | Mesh checksums. **Restart required.** |
 | `#DPDEDUP<ms>` | 0–10000 | 750 | Window for suppressing a command that arrives on two transports. 0 disables. |
 
@@ -280,7 +280,7 @@ On the **command serial port**, RAD reports every position change as
 |---|---|
 | `#DPCONFIG` | Dump every setting as replayable `#DPKEY=VALUE` lines. |
 | `#DPSTATUS` | Firmware version, uptime, sensor state, motion state, last fault. |
-| `#DPSTATS` | Parser, sensor, dedup, and mesh counters. |
+| `#DPSTATS` | Parser, sensor, dedup, and mesh counters, and `MeshChannel=` (the radio's channel now; 0 = mesh off). |
 | `#DPDEBUG<0\|1>` | Live ~4 Hz telemetry on the console. Not saved. |
 | `#DPRESTART` | Reboot. |
 | `#DPZERO` | Erase settings (sequences kept) and reboot. |

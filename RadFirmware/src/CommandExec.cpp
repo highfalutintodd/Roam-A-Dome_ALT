@@ -282,6 +282,7 @@ void CommandExec::execute(const Command& cmd, Print& reply) {
         reply.printf("MeshRx=%lu\n", (unsigned long)fStats->meshRx);
         reply.printf("MeshDropped=%lu\n", (unsigned long)fStats->meshDropped);
         reply.printf("MeshEstops=%lu\n", (unsigned long)fStats->meshEstops);
+        reply.printf("MeshChannel=%u\n", fStats->meshChannel);
         break;
     }
     case CmdId::kRestart:

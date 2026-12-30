@@ -4,6 +4,9 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <atomic>
+#include "WCB_ChanSyncWire.h"   // channel sync wire format + decisions; byte-identical to the WCB firmware's copy
+#include "WCB_SeqNamesWire.h"   // the sequence-names reply's pages: split, header, reassembly; byte-identical too
+#include "WCB_ResultWire.h"     // a result too long for one reply, in parts (one sequence's value); byte-identical too
 
 // Forward declaration — WCBStream is defined in WCBStream.h.
 // Keeps this header self-contained; users include WCBStream.h only when needed.
@@ -49,6 +52,7 @@ class WCBStream;
 #define WCB_PACKET_COMMAND    0   // A text command (or raw binary) directed at a target
 #define WCB_PACKET_ACK        1   // Acknowledgement that a COMMAND was received
 #define WCB_PACKET_HEARTBEAT  2   // Periodic keepalive broadcast — no command payload
+#define WCB_PACKET_ETM_BOOT  11   // A WCB's "I just (re)booted" announce (matches firmware PACKET_TYPE_ETM_BOOT)
 #define WCB_PACKET_WDP       12   // WDP device-identity advert (matches firmware PACKET_TYPE_WDP)
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -75,11 +79,12 @@ constexpr uint8_t broadcast = 0;
 // Library limits
 // ─────────────────────────────────────────────────────────────────────────────
 #define WCB_MAX_BOARDS   20   // Maximum WCB IDs supported (1–20)
-#define WCB_MESH_CHANNEL  1   // Default ESP-NOW mesh channel (1–11). The ESP32 has ONE
-                              // radio, so this MUST match the channel every WCB is on or
-                              // this device is silently unreachable. If your fleet runs on
-                              // a non-default channel (set via ?WCBCH / the Wizard), call
-                              // setMeshChannel(ch) before begin() to match it.
+#define WCB_MESH_CHANNEL  1   // Default ESP-NOW mesh channel (1–11; 12-13 need setRegion()).
+                              // The ESP32 has ONE radio, so this MUST match the channel
+                              // every WCB is on or this device is silently unreachable
+                              // (channel sync, 1.19.0, finds the mesh again; see below).
+                              // If your fleet runs on a non-default channel (set via ?WCBCH
+                              // / the Wizard), call setMeshChannel(ch) before begin().
 #define WCB_PENDING_MAX  10   // In-flight COMMAND slots tracked for ACK.
                               // Matches the WCB firmware's ETM_PENDING_MAX so
                               // client ensured traffic has the same depth as
@@ -112,6 +117,29 @@ constexpr uint8_t broadcast = 0;
 #define WCB_WDP_TEMP_NEIGHBOR_TTL_MS 50000UL  // Drop a TEMPORARY neighbor after this shorter silence
                               // (~3 missed 15s temp adverts) so a powered-off relay clears from the
                               // roster in <1 min instead of lingering the full ~3 min neighbor TTL.
+
+// ── Transmit watchdog (setTxWatchdog, 1.18.0) ───────────────────────────────
+#define WCB_TXWD_PROBE_MS   30000UL  // default: prove the mesh still hears this device this often
+#define WCB_TXWD_ANSWER_MS   2500UL  // a WCB answers a solicit within 0.6 s (WCB_WDP.cpp jitter); wait this long
+#define WCB_TXWD_RETRY_MS    5000UL  // once a probe goes unanswered, ask again this soon
+#define WCB_TXWD_MISSES      3       // unanswered probes in a row that make a stall (one lost frame is not)
+#define WCB_TXWD_HEARD_MS   15000UL  // a judge must have been heard this recently (WCB heartbeats are ~10 s)
+#define WCB_TXWD_RECOVER     2        // answered probes in a row that end a stall (one can be a coincidence)
+#define WCB_TXWD_RELAPSE_MS 180000UL  // a stall this soon after a recovery skips level 1 (the restart did not hold)
+
+// The library's version as a number - major*10000 + minor*100 + patch - kept equal to library.properties, so a
+// consumer can refuse to build against one too old: #if WCB_CLIENT_VERSION_NUM < 11900 ... #error ... #endif
+#define WCB_CLIENT_VERSION_NUM 12000
+
+// ── Channel sync (1.19.0) ────────────────────────────────────────────────────
+// Design: WCB repo docs/CHANNEL_SYNC.md. Wire format and every decision: WCB_ChanSyncWire.h
+// (namespace chansync), the same file the WCB firmware compiles. These are the library's own.
+#define WCB_CHSYNC_QUIET_MS   3000UL  // a search waits this long after the last command / raw packet in or out
+#define WCB_CHSYNC_DEDUP_MS   5000UL  // a MOVE's moveId is remembered this long (its 5 frames span 1.2 s)
+#define WCB_CHSYNC_SETTLE_MS   150UL  // after a pull's last frame, before leaving that channel (ESP-NOW sends are queued)
+#define WCB_CHSYNC_TRIGGER_RESET_MS 600000UL  // a search condition clear this long starts a NEW schedule (firmware's TRIGGER_RESET_MS)
+#define WCB_CHSYNC_VIEW_SETTLE_MS     5000UL  // after begin(): the boot SOLICIT's adverts have landed (operator move waits)
+#define WCB_CHSYNC_HOST_MOVE_MS      60000UL  // a host that took a move and has not restarted: said loudly this often
 
 // ── Ensured-delivery (ETM) retransmit tuning ─────────────────────────────────
 // Applies ONLY to send()/broadcast() calls made with ensured=true. These values
@@ -188,6 +216,10 @@ typedef struct __attribute__((packed)) {
 #define WCB_MGMT_MAX_CHUNKS        16    // firmware MGMT_MAX_CHUNKS (uint16 mask)
 #define WCB_MGMT_CHUNK_LEN         179   // payload[180] minus NUL (firmware strncpy)
 #define WCB_MGMT_MAX_COMMAND_LEN   ((size_t)WCB_MGMT_CHUNK_LEN * WCB_MGMT_MAX_CHUNKS)
+#define WCB_MGMT_RX_TIMEOUT_MS     15000UL  // abandon a half-received fragment session after this
+                                            // silence. Matches the WCB firmware reassembly window;
+                                            // a sender needs only ~10 ms/chunk, so anything near this
+                                            // means the peer stopped or went away.
 
 typedef struct __attribute__((packed)) {
     char     structPassword[40];   // network password — must match all peers
@@ -198,6 +230,92 @@ typedef struct __attribute__((packed)) {
     uint8_t  totalChunks;          // total chunks in this session
     char     payload[180];         // command-string fragment
 } wcb_packet_mgmt_t;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Stored-sequence inventory request (see requestSequenceNames / onSequenceNames)
+//
+// Two packets, both byte-identical to the WCB firmware's espnow_struct_config_req
+// (43 B) and espnow_struct_config_frag (230 B). The firmware routes inbound ESP-NOW
+// BY SIZE and only then by packetType — CONFIG_REQ(5) and MGMT_FRAG_UNICAST(5) share
+// a type number and are told apart solely by 43 vs 226 bytes. So these sizes are
+// load-bearing: a stray field here silently routes the packet into another handler
+// (or nowhere). The static_asserts in WCB_Client.cpp pin them.
+//
+// Why names and not the whole config: the firmware's config pull carries sequence
+// VALUES and caps at 16 chunks (~2912 chars) for the ENTIRE board config, which a
+// real sequence set exhausts — and the target then sends NOTHING, with the "too
+// large" diagnostic behind a debug flag. An inventory is ~16 bytes per entry.
+// ─────────────────────────────────────────────────────────────────────────────
+#define WCB_PACKET_SEQ_REQ     13  // firmware PACKET_TYPE_SEQ_REQ     (this → target)
+#define WCB_PACKET_SEQ_FRAG    14  // firmware PACKET_TYPE_SEQ_FRAG    (target → this)
+#define WCB_PACKET_SEQVAL_REQ  15  // firmware PACKET_TYPE_SEQVAL_REQ  (this → target)
+#define WCB_PACKET_SEQVAL_FRAG 16  // firmware PACKET_TYPE_SEQVAL_FRAG (target → this)
+// A names list longer than one reply (2912 characters, about 180 names) comes a page per
+// request (1.19.0, WCB_SeqNamesWire.h): the page request rides the 59-byte struct, the page
+// comes back as type 29. A WCB that predates it drops the 28 and answers the type-13 copies
+// sent behind it.
+#define WCB_PACKET_SEQ_PAGE_REQ 28 // firmware PACKET_TYPE_SEQ_PAGE_REQ (this → target)
+#define WCB_PACKET_SEQ_PAGE    29  // firmware PACKET_TYPE_SEQ_PAGE     (target → this)
+// One sequence's value longer than one reply comes a part per request (1.20.0, WCB_ResultWire.h): the part
+// request rides the 59-byte struct with the key, the part comes back as type 34. A WCB that predates it drops
+// the 31 and answers the type-15 copies sent behind it (TOOBIG for a value that long).
+#define WCB_PACKET_SEQVAL_PART_REQ 31 // firmware PACKET_TYPE_SEQVAL_PART_REQ (this → target)
+#define WCB_PACKET_SEQVAL_PART     34 // firmware PACKET_TYPE_SEQVAL_PART     (target → this)
+#define WCB_SEQ_PAYLOAD_SIZE  183  // firmware CONFIG_PAYLOAD_SIZE
+#define WCB_SEQ_MAX_CHUNKS    16   // firmware MGMT_MAX_CHUNKS (uint16 mask)
+#define WCB_SEQ_KEY_MAX       15   // NVS key limit — a longer key cannot be stored at all
+
+typedef struct __attribute__((packed)) {
+    char    structPassword[40];
+    uint8_t packetType;            // WCB_PACKET_SEQ_REQ
+    uint8_t targetWCB;             // board to ask
+    uint8_t requesterWCB;          // this device's ID — the target answers only this
+} wcb_packet_seq_req_t;
+
+// Single-sequence request (59 B). Separate from the 43-byte request above purely
+// because it must carry the key. Sending `?SEQ,GET,<key>` as an ordinary command
+// would NOT work: a command arriving over ESP-NOW does not carry its sender into
+// the firmware's handler, so the target could not tell who to answer.
+typedef struct __attribute__((packed)) {
+    char    structPassword[40];
+    uint8_t packetType;            // WCB_PACKET_SEQVAL_REQ
+    uint8_t targetWCB;
+    uint8_t requesterWCB;
+    char    key[16];               // NUL-terminated, ≤15 chars
+} wcb_packet_seqval_req_t;
+
+// One part of one sequence's value (59 B, 1.20.0): the key without its NUL - a 15-character key
+// fills the field. Part 0 is the first request; the WCB reads the value again for every part.
+typedef struct __attribute__((packed)) {
+    char    structPassword[40];
+    uint8_t packetType;            // WCB_PACKET_SEQVAL_PART_REQ
+    uint8_t targetWCB;
+    uint8_t requesterWCB;
+    uint8_t part;                  // 0-based
+    char    key[15];               // NUL-padded
+} wcb_packet_seqvalpart_req_t;
+
+// One page of the names (59 B, the size of the request above on purpose: the 43-byte request
+// has no spare byte, and a WCB takes 59-byte requests on the queue its names handler reads).
+typedef struct __attribute__((packed)) {
+    char    structPassword[40];
+    uint8_t packetType;            // WCB_PACKET_SEQ_PAGE_REQ
+    uint8_t targetWCB;
+    uint8_t requesterWCB;
+    uint8_t page;                  // 0-based
+    uint8_t reserved[15];          // zero
+} wcb_packet_seqpage_req_t;
+
+typedef struct __attribute__((packed)) {
+    char     structPassword[40];
+    uint8_t  packetType;           // WCB_PACKET_SEQ_FRAG
+    uint8_t  sourceWCB;            // board that answered
+    uint8_t  requesterWCB;         // who this is for
+    uint16_t sessionId;
+    uint8_t  chunkIdx;
+    uint8_t  totalChunks;
+    char     payload[WCB_SEQ_PAYLOAD_SIZE];
+} wcb_packet_seq_frag_t;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal state types
@@ -216,7 +334,12 @@ struct WCBBoardStatus {
     bool          haveCmdSeq = false;
     uint16_t      cmdSeqHigh = 0;   // highest COMMAND seq seen from this board
     uint32_t      cmdSeqMask = 0;   // 32-wide backlog of recently-seen older seqs
+    unsigned long seqResetMs = 0;   // millis() when a boot announce last cleared the window (0 = never)
 };
+
+// A rebooted WCB sends three boot announces ~1.2 s apart. The anti-replay window is cleared on the first one only;
+// later announces from the same board within this hold are presence only (see the WCB_PACKET_ETM_BOOT case).
+#define WCB_BOOT_RESET_HOLD_MS 4000
 
 // Tracks an in-flight COMMAND that is waiting for an ACK.
 // When an ACK arrives with a matching seqNum the slot is updated; a unicast
@@ -257,11 +380,17 @@ struct WCBPending {
 // An airtime metric, if it is ever wanted, needs its own counter — not this one.
 //
 // WHY sent AND retries ARE SEPARATE: `sent` counts COMMANDS, `retries` counts
-// EXTRA attempts; total airtime for a peer is sent + retries. Folding retries
-// into `sent` would let a link that retries constantly show a healthy-looking
-// ackd/sent ratio while flooding the mesh.
+// EXTRA attempts, so sent + retries is the DELIVERY ATTEMPTS aimed at that peer.
+// Folding retries into `sent` would let a link that retries constantly show a
+// healthy-looking ackd/sent ratio while flooding the mesh.
+//   That is attempts, NOT frames on the air, and the two differ for broadcasts:
+// one ensured broadcast puts ONE frame up but credits `sent` to every board in
+// expected[], so summing sent+retries across peers over-counts the initial frame
+// by (N-1). Per-board RETRIES are genuinely separate unicast frames, so those do
+// count once each. getBroadcastSent() is the frame counter; use it, not this sum,
+// if what you want is airtime.
 //
-// INVARIANT, per peer AND in the aggregate:  ackd + failed + noSlot <= sent
+// INVARIANT, per peer AND in the aggregate:  ackd + failed + unguaranteed <= sent
 // The difference is commands still in flight. Observing the left side exceed
 // `sent` means a pending slot was settled twice — a bug in this library, not a
 // lost packet. What holds it together is that ONE predicate (_statExpects)
@@ -282,15 +411,18 @@ struct WCBPeerStats {
     uint32_t failed;   // we stopped waiting for this peer's ACK without getting
                        // one — retries exhausted, peer dropped offline, slot
                        // evicted, or a best-effort unicast that timed out
-    uint32_t noSlot;   // a send that asked for a pending slot and was denied one
-                       // because the table was saturated: transmitted once,
-                       // never tracked, so no ACK can ever match it and it can
-                       // never become ackd or failed. Covers BOTH an ensured
-                       // send losing its guarantee and a best-effort unicast
-                       // losing its ACK tracking. Separate from `failed` on
-                       // purpose — this is local backpressure, not a link
-                       // problem, and conflating them sends someone to check
-                       // antennas over a software condition.
+    uint32_t unguaranteed; // sent, but WITHOUT a delivery guarantee: it asked for
+                       // a pending slot and was denied one because the table was
+                       // saturated, so it was transmitted once and never tracked.
+                       // No ACK can ever match it, so it can never become ackd or
+                       // failed. Covers BOTH an ensured send losing its guarantee
+                       // and a best-effort unicast losing its ACK tracking.
+                       //
+                       // NOT "not sent" — the packet is on the air either way; the
+                       // pending table is a confirmation registry, not a TX queue.
+                       // Separate from `failed` on purpose: this is local
+                       // backpressure, not a link problem, and conflating them
+                       // sends someone to check antennas over a software condition.
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,6 +462,21 @@ struct WCBNeighbor {
     uint8_t       maestroIds[9];     // this board's local Maestro IDs
     uint8_t       maestroCount;
     char          portLabels[5][25]; // advertised serial-port labels ("" = unlabeled)
+    // Fingerprint of this board's STORED SEQUENCE inventory (WDP TLV 0x13).
+    // Changes whenever a sequence is saved, renamed or erased on that board, so a
+    // consumer can cache the name list from requestSequenceNames() and re-pull only
+    // when this moves — instead of polling. 0 = not advertised (firmware older than
+    // the TLV); it does NOT mean "no sequences", because an EMPTY inventory hashes
+    // to the FNV-1a basis 0x811C9DC5.
+    uint32_t      seqHash;
+    // Channel sync facts (WDP TLV 0x14 CHAN, 1.19.0). chanValid false = its latest advert carried
+    // no CHAN TLV (firmware older than channel sync): channel sync then derives its key - a WCB's
+    // rank is its number, a client's 100 + id, unpinned, sync off (docs/CHANNEL_SYNC.md §2).
+    bool          chanValid;
+    uint8_t       chanChannel;       // the channel it says it is on
+    uint8_t       chanRank;          // its leader rank (chansync::RANK_*; lower leads)
+    uint8_t       chanFlags;         // chansync::F_PINNED / chansync::F_SYNC
+    char          chanCc[3];         // its region ("01", "DE", ...)
     unsigned long lastSeenMs;        // millis() of the last advert heard
 };
 
@@ -350,6 +497,47 @@ typedef void (*WCBCommandCallback)(uint8_t senderID, const char* command);
 // callback is registered — use isOnline() to poll status at any time.
 typedef void (*WCBStatusCallback)(uint8_t wcbID, bool online);
 
+// ── Transmit watchdog (1.18.0, setTxWatchdog) ────────────────────────────────
+// Called when the watchdog's level changes. Runs from update() - the LOOP task -
+// so flash, NVS, allocation and even a restart are safe inside it.
+//   level 1 : boards this device still hears have stopped answering it (WDP
+//             solicits drew no advert and no ACK came, WCB_TXWD_MISSES probes in a
+//             row); the library has just restarted ESP-NOW and put the mesh MAC back
+//   level 2 : still unanswered WCB_TXWD_MISSES probes after that restart - the
+//             library cannot fix it from here, and a reboot of this device may. It
+//             fires again after every further restart the library tries.
+//   level 0 : answered again (after a level 1 or 2)
+//   stalledMs : how long the mesh has not answered (for level 0: how long it was)
+typedef void (*WCBTxStallCallback)(uint8_t level, uint32_t stalledMs);
+
+// A snapshot of the transmit watchdog (getTxWatchStatus).
+struct WCBTxWatchStatus {
+    bool     enabled;
+    uint8_t  level;         // 0 answered, 1 ESP-NOW restarted, 2 still unanswered after that
+    uint8_t  misses;        // probes in a row that drew no answer
+    uint32_t probes;        // WDP solicits the watchdog has sent
+    uint32_t restarts;      // ESP-NOW restarts the watchdog has made
+    uint32_t sendErrors;    // esp_now_send() calls that returned an error, all senders
+    uint32_t sinceProofMs;  // ms since the mesh last showed it hears this device; 0xFFFFFFFF = never
+};
+
+// ── Channel sync (1.19.0, onChannelMove) ─────────────────────────────────────
+// Called ONCE when a MOVE this device accepted - or one it announced itself (its
+// own search, or chanSyncMove) - reaches its switch time. Runs from update(), the
+// LOOP task, so NVS writes are safe inside it.
+//   channel : the mesh's new channel. Persist it either way, so the next boot
+//             starts there (setMeshChannel() before begin()).
+// Return true if the host applies the move itself: a SoftAP (or a STA joined to a
+// network) moves only by restarting, so save, then restart from the host's own loop -
+// never from inside this callback. The library then leaves the radio alone and treats
+// the device as leaving: no search, no other move, no operator move until the restart,
+// and a loud log line every WCB_CHSYNC_HOST_MOVE_MS while it has not happened. (A host
+// that applies it live instead, with no SoftAP, calls setMeshChannel(channel): that ends it.)
+// Return false and the library switches the radio live (esp_wifi_set_channel) -
+// possible only with no SoftAP up and no STA association. With either and no callback
+// (or false), the library logs that it cannot move and stays.
+typedef bool (*WCBChannelMoveCallback)(uint8_t channel);
+
 // Called for any received ESP-NOW packet whose size is NOT the standard
 // wcb_packet_etm_t (252 B) — e.g. an application layer's own structs (the
 // NaviCore OTA control/data packets are 55/243 B). The packet has already
@@ -365,6 +553,48 @@ typedef void (*WCBRawPacketCallback)(const uint8_t* mac, const uint8_t* data, in
 // (WiFi) task — keep it minimal; poll getNeighbor() from loop() for heavier
 // work. `nb` is valid only for the duration of the call.
 typedef void (*WCBNeighborCallback)(const WCBNeighbor& nb);
+
+// Called when a board answers requestSequenceNames() with its stored-sequence
+// inventory. FIRES ON THE LOOP TASK (from update()), so it is safe to do real work
+// (allocate, touch flash, rebuild a UI model) inside it.
+//   wcbNumber : the board that answered
+//   hash      : inventory fingerprint — the same value that board advertises as
+//               WCBNeighbor::seqHash. Cache it; re-request only when it changes.
+//   count     : number of sequence names
+//   names     : comma-separated key list, NUL-terminated ("" when count == 0).
+//               Keys can never contain a comma (the firmware takes a stored key as
+//               everything before the first comma), so a plain split is safe.
+// Fires ONCE per request, with the whole list, also when the board sent it in pages
+// (1.19.0): a list arriving page by page is joined first, so every call is a whole
+// inventory, as before - a consumer that replaces its cached list on each call can
+// never cache part of one.
+// `names` points at library-owned memory that is freed when the callback returns —
+// copy anything you need to keep.
+typedef void (*WCBSequenceNamesCallback)(uint8_t wcbNumber, uint32_t hash,
+                                         uint16_t count, const char* names);
+
+// Outcome of a requestSequence() — the target distinguishes these explicitly rather
+// than answering with silence, which is what makes the config-pull path unusable.
+enum WCBSeqStatus : uint8_t {
+    WCB_SEQ_OK       = 0,   // `value` holds the sequence
+    WCB_SEQ_NOTFOUND = 1,   // no such key on that board (`value` empty)
+    WCB_SEQ_TOOBIG   = 2,   // the value does not fit one reply and the WCB predates values in parts;
+                            // a current WCB sends it in parts instead (`value` empty)
+};
+
+// Called when a board answers requestSequence() with ONE sequence's contents.
+// FIRES ON THE LOOP TASK (from update()) — safe to allocate / touch flash.
+//   wcbNumber : the board that answered
+//   key       : the sequence key that was asked for (echoed back, so a consumer
+//               walking a list can match the answer to its request)
+//   status    : see WCBSeqStatus — always check this before trusting `value`
+//   value     : the stored sequence, NUL-terminated; "" unless status is WCB_SEQ_OK.
+//               Commands inside it are separated by the board's delimiter
+//               (normally '^'), and `***` marks an inline comment.
+// `key` and `value` point at library-owned memory freed when the callback
+// returns — copy anything you need to keep.
+typedef void (*WCBSequenceValueCallback)(uint8_t wcbNumber, const char* key,
+                                         WCBSeqStatus status, const char* value);
 
 // ── Bulk-transfer callbacks (see onBulkBegin/onBulkChunk/onBulkComplete) ──────
 // ALL THREE FIRE ON THE LOOP TASK (from update()), never the RX/WiFi task, so the
@@ -635,6 +865,175 @@ public:
     // never called.
     bool sendToSpecialPeer(const char* command, bool ensured = true);
 
+    // ── Transmit watchdog (1.18.0) ─────────────────────────────────────────────
+    //
+    // Off by default. A device can go on HEARING the mesh while nothing it sends
+    // arrives: NaviCore did, for 20 minutes, after ten minutes of heavy relayed
+    // traffic (WCB repo HIL run 20261014-084137) - every WCB listed it offline and
+    // dropped out of its WDP table while its own roster showed them all online, and
+    // only a reboot brought it back. Nothing on the device could see it, because
+    // broadcasts are never acknowledged.
+    //
+    // With the watchdog on, the library proves every `probeIntervalMs` that the mesh
+    // still hears this device, using only what WCBs already do: it broadcasts a WDP
+    // SOLICIT (as ?WDP,POLL does) and expects a fresh advert from a board within
+    // WCB_TXWD_ANSWER_MS - a WCB answers a solicit within 0.6 s and prints nothing
+    // unless ?DEBUG,MGMT is on. An ACK to any send counts as proof too, and makes the
+    // next probe unnecessary. Only boards heard within WCB_TXWD_HEARD_MS that have
+    // advertised before are asked, so a fleet with WDP off, or with nobody around,
+    // is never judged. With two or more such boards a probe counts as answered only
+    // when at least two advertise within the window: a solicit makes every board
+    // answer, while a board's own 60 s advert landing in the window is a coincidence
+    // (one did, in HIL run 20261014-173713, and the first cut called a dead radio
+    // recovered). WCB_TXWD_MISSES unanswered probes in a row (WCB_TXWD_RETRY_MS
+    // apart once one is missed) restart ESP-NOW and put the mesh MAC back (level 1);
+    // as many more after that report level 2 to onTxStall(), where the app decides
+    // whether to reboot. A stall ends only after WCB_TXWD_RECOVER answered probes in
+    // a row, and one that comes back within WCB_TXWD_RELAPSE_MS of ending goes
+    // straight to level 2. Every level change is printed with the radio's MAC,
+    // channel, send errors and internal heap, so the cause can be read off the log.
+    //
+    // Cost while healthy: one ~10-byte broadcast per interval and one advert back
+    // from each board. Call after begin() or before it.
+    //   probeIntervalMs : 5000 - 600000 (clamped); default WCB_TXWD_PROBE_MS
+    void setTxWatchdog(bool enabled, uint32_t probeIntervalMs = WCB_TXWD_PROBE_MS);
+
+    // Register or replace the watchdog's level-change callback (see
+    // WCBTxStallCallback). Fires on the LOOP task, from update().
+    void onTxStall(WCBTxStallCallback callback);
+
+    // A snapshot of the watchdog's counters. Safe from loop().
+    WCBTxWatchStatus getTxWatchStatus() const;
+
+    // TEST ONLY - a fault injector for hardware-in-the-loop tests. Every frame this
+    // library would send is reported as sent and never handed to the radio, as a
+    // wedged radio's would be:
+    //   mode 1 : until the watchdog's next ESP-NOW restart (the recovery it can make)
+    //   mode 2 : until reboot (the case only a reboot fixes)
+    //   mode 0 : off
+    // RAM only. Never call it in a shipping sketch.
+    void debugTxWedge(uint8_t mode);
+
+    // ── Channel sync (1.19.0) ──────────────────────────────────────────────────
+    //
+    // The ESP32 has one radio, so every board, every client and any access point
+    // one of them hosts share ONE channel; a device on another channel hears
+    // nothing and nobody hears it. Channel sync keeps the whole mesh on one
+    // channel when it moves, and brings strays back. Design: WCB repo
+    // docs/CHANNEL_SYNC.md. Wire format and decisions: WCB_ChanSyncWire.h, the
+    // file the WCB firmware compiles too, so both sides judge the same way.
+    //
+    // WHO LEADS. Every device has a key (id, rank, pinned). The best key present
+    // leads (chansync::better): a device that can lead beats one that cannot
+    // (rank 255), a pinned one (a WCB joined to an access point) beats an unpinned
+    // one, then the lower rank, then the lower id. WCB n has rank n; NaviCore sets
+    // 0; any other client defaults to 100 + its device id. A WCB_Client device is
+    // never pinned. Only a device that TAKES PART leads (its CHAN TLV has SYNC): one
+    // with sync off, or firmware older than channel sync (a derived key), cannot
+    // move or search, so it is heard but never anyone's leader - the WCB firmware's
+    // rule too. Advertised in WDP TLV 0x14 CHAN, so CALL setIdentity(): a device
+    // that sends no advert gets a derived key on the WCBs, and never leads. After
+    // begin() the library sends one WDP SOLICIT (after the first boot advert) so the
+    // neighbors' CHAN facts arrive in seconds, not at their next 60 s advert.
+    //
+    // MOVE (ETM packet type 25). The leader broadcasts "the mesh moves to channel
+    // N" 5 times, 300 ms apart, switching 1.5 s after the first; every frame carries
+    // the time left. A follower acts on the first frame of a move and obeys
+    // (chansync::judgeMove) unless sync is off here, the channel is outside this
+    // device's region, it is already there, or a device this one hears outranks the
+    // sender. One heard at home while a search is under way is held and judged when
+    // the search is over. At the switch, onChannelMove() decides how it is applied;
+    // a live switch first waits (at most chansync::MOVE_DEFER_MAX_MS, 30 s) for what
+    // it would cut: a fragmented send, a bulk transfer, a sequence request, a sent
+    // command awaiting its ACK, raw packets arriving (OTA, a config pull).
+    //
+    // SEARCH (PROBE 26 / REPLY 27). A device that leads its group (nobody it hears
+    // outranks it) and misses a board it knows - a floor peer (1..wcb_quantity), a
+    // learned peer or the special peer, offline by the heartbeat sweep (50 s);
+    // devices ever seen advertising TEMPORARY or rank 255 are never missed (kept in
+    // NVS) - visits every other channel
+    // its region allows: switch, broadcast a PROBE, listen 150 ms. Then it either
+    // takes its group to a better leader it found (a MOVE at home) or visits each
+    // worse group and sends it a MOVE home (3 frames, 100 ms apart, 600 ms). Not
+    // before 40 s after boot, only once the condition has held 10 s, then attempts
+    // at 0, 1, 2, 4, 8, 16 and 32 minutes - each the gap after the one before
+    // STARTED, so held-up attempts never run back to back - then none until a reboot,
+    // chanSyncSearchNow(), or the condition stays clear WCB_CHSYNC_TRIGGER_RESET_MS
+    // (10 min; a briefer clear carries on the same schedule). A search waits until
+    // it can hop (no SoftAP stations connected, no STA association) and the device
+    // is quiet: no ensured send outstanding, no fragmented send, bulk transfer or
+    // sequence request in flight, no transmit-watchdog probe out, and no command or
+    // raw packet in or out for WCB_CHSYNC_QUIET_MS. While it is off its own channel
+    // (about 1.5-2 s) update() sends nothing else - no heartbeat, advert, retry or
+    // watchdog probe - every send from the app returns false, and every received
+    // frame except a REPLY is dropped. Every device with sync on answers a PROBE,
+    // after (id % 16) x 3 ms, naming the best device it hears.
+    //
+    // All the radio work happens in update(), on the loop task. The ESP-NOW receive
+    // callback only copies the frames; nothing is decided, sent or printed there.
+    // Like WDP, these frames ride the ETM struct, so the WCBs need ETM on.
+
+    // Leader rank, 0-255 (lower leads). Default 100 + device id. NaviCore uses 0;
+    // chansync::RANK_NEVER (255) never leads or searches (a management relay) but
+    // still follows. Call before begin() (a later call takes effect at the next advert).
+    void    setChanSyncRank(uint8_t rank);
+    uint8_t chanSyncRank() const;
+
+    // Take part or not. Default on. Live: off cancels a pending move and ends a
+    // search (back home). The host persists it. Off behaves exactly as before 1.19.0:
+    // never moves, never searches, never answers a PROBE.
+    void    setChanSyncEnabled(bool on);
+    bool    chanSyncEnabled() const { return _csEnabled; }
+
+    // Region (channels 12-13). Call before begin(): "01" (default, world safe, 1-11)
+    // or an ESP-IDF country code - AT AU BE BG BR CA CH CN CY CZ DE DK EE ES FI FR GB
+    // GR HK HR HU IE IN IS IT JP KR LI LT LU LV MT MX NL NO NZ PL PT RO SE SI SK TW US.
+    // Anything else is refused (logged) and the previous region kept. begin() applies
+    // it after WiFi starts and before the channel is set, with 802.11d off
+    // (esp_wifi_set_country_code(cc, false)) so a STA association cannot change it.
+    // "01" makes no call - unless the WiFi driver restored another region from flash
+    // (the IDF stores the country there), which "01" then resets to the IDF default.
+    // If WiFi is already started when this is called (a SoftAP raised before begin()),
+    // it is applied at once too, so raise the AP AFTER this call to put it on 12-13.
+    // Legality is the operator's call: 12-13 are legal in Europe and most of the
+    // world; WiFi devices in the US are limited to 1-11.
+    void        setRegion(const char* cc);
+    const char* region() const { return _csRegion; }
+
+    // The region's top channel, capped at 13 (from esp_wifi_get_country after begin();
+    // before it, 11 for "01" and 13 for any other region).
+    uint8_t maxChannel() const;
+
+    // The mesh channel this device is on now (during a search: the channel it will
+    // return to).
+    uint8_t currentChannel() const;
+
+    // Register the move callback (see WCBChannelMoveCallback). Loop task.
+    void    onChannelMove(WCBChannelMoveCallback cb) { _csMoveCb = cb; }
+
+    // Run one search now (when the device is quiet, within 30 s), if it can hop and
+    // leads its group - a device it hears that outranks it is the one to search: the
+    // findings are weighed against the searcher. Not in the 40 s boot grace (the view
+    // of who leads is still settling). Logs why not. Restarts the attempt schedule.
+    // A rank-255 device (never leads) can search only while it hears nobody that takes
+    // part, which is how a stranded relay finds the mesh again.
+    void    chanSyncSearchNow();
+
+    // Operator move of the whole mesh to `channel`: a MOVE with the OPERATOR flag,
+    // which every unpinned follower obeys whoever sent it; this device moves with it.
+    // Refused (false, and *why says why) when: not started, sync off, within
+    // WCB_CHSYNC_VIEW_SETTLE_MS of begin() (the neighbors' facts are still arriving),
+    // the channel is outside 1..maxChannel() or is the current one, a move or search
+    // is already running (or the host is still applying one), a SoftAP is up or the
+    // STA is associated and no onChannelMove() is registered (this device could not
+    // follow), or a PINNED device is heard - it would stay, the mesh would go, and
+    // searching would bring everyone back.
+    bool    chanSyncMove(uint8_t channel, String* why = nullptr);
+
+    // Human-readable state, then one machine line:
+    // [CHSYNC:EN=,CH=,MAXCH=,CC=,RANK=,PIN=,LEAD=,LRANK=,LPIN=,STATE=idle|search|move]
+    void    printChanSyncStatus(Print& out);
+
     // ── Callbacks ────────────────────────────────────────────────────────────
 
     // Register or replace the command callback after construction.
@@ -676,6 +1075,104 @@ public:
 
     // Number of neighbors currently in the table.
     uint8_t neighborCount();
+
+    // ── Stored-sequence inventory ──────────────────────────────────────────────
+
+    // Register the callback fired when a board answers requestSequenceNames().
+    // Registering it also ARMS interception of the response packets: until a
+    // callback is set, SEQ_FRAG packets fall through to onRawPacket() exactly as
+    // before, so a sketch that doesn't use this is completely unaffected.
+    void onSequenceNames(WCBSequenceNamesCallback callback);
+
+    // Ask WCB `wcbNumber` for the NAMES of its stored sequences (?SEQ keys) — not
+    // their contents. The reply arrives asynchronously on the callback above,
+    // typically within ~100 ms on a quiet mesh.
+    //
+    // The request is broadcast three times (a first frame to a board is routinely
+    // dropped on a busy mesh); the target dedups within 1.5 s, so this still yields
+    // exactly ONE response. Only one request may be in flight at a time — a second
+    // call while one is pending returns false rather than corrupting reassembly.
+    // A request that gets no answer within ~4 s is abandoned silently; just call
+    // again.
+    //
+    // A list longer than one reply (2912 characters, about 180 names) comes in
+    // pages (1.19.0): the first request asks for page 0 in a form only a WCB with
+    // paged names answers, and the old form behind it; the library then asks for
+    // each further page itself (each up to 3 times, 3 s apart), starts over if the
+    // list changes mid-pull (at most twice), and fires the callback once with the
+    // whole list - about 0.8 s a page. A pull that cannot finish (a page that never
+    // comes, a list that keeps changing, no heap for it, 60 s) is abandoned, with a
+    // "[WCB_Client] sequence names ..." line on Serial and no callback; so is a
+    // reply that is not an inventory, such as the "[ERROR] Result too large" text a
+    // WCB before paged names sends for a list that does not fit one reply.
+    //
+    // Returns false if: not started, `wcbNumber` out of range, a request is already
+    // pending, no callback registered, or the reassembly buffer couldn't be
+    // allocated (~3 KB, held only while the request is in flight; a paged list also
+    // holds its own length until the callback returns).
+    bool requestSequenceNames(uint8_t wcbNumber);
+
+    // True while a requestSequenceNames() or requestSequence() is awaiting its
+    // reply. Both share one reassembly slot, so this gates either kind.
+    bool sequenceNamesPending() const { return _seqPending; }
+
+    // Register the callback fired when a board answers requestSequence().
+    // Like onSequenceNames(), registering it also arms interception of the reply.
+    void onSequenceValue(WCBSequenceValueCallback callback);
+
+    // Fetch ONE sequence's full contents from `wcbNumber` by key.
+    //
+    // Deliberately one at a time. A single value is bounded (3999 characters, the store's
+    // limit) but the whole set is not — pull the name list with requestSequenceNames() and
+    // walk it, which has no aggregate ceiling, fetches lazily, and resumes cleanly if a board
+    // drops mid-walk.
+    //
+    // A value too long for one mesh reply (2912 characters with its "<key>,OK," head) comes
+    // in parts (1.20.0, WCB_ResultWire.h): the first request asks for part 0 in a form only a
+    // WCB with values in parts answers, and the old form behind it; the library then asks for
+    // each further part itself (each up to 3 times, 3 s apart), starts over if the value is
+    // edited mid-pull (at most twice), checks the whole against its CRC, and fires the
+    // callback once with the whole value. A WCB that predates it answers TOOBIG, as before.
+    // A pull that cannot finish is abandoned with a "[WCB_Client] sequence ..." line on Serial
+    // and no callback.
+    //
+    // Shares the single in-flight slot with requestSequenceNames(): returns false if
+    // either is already pending. Same ~4 s silent abandon when no answer comes at all.
+    //
+    // Returns false if: not started, `wcbNumber` out of range, key empty or longer
+    // than WCB_SEQ_KEY_MAX, a request is already pending, no callback registered, or
+    // the reassembly buffer couldn't be allocated.
+    bool requestSequence(uint8_t wcbNumber, const char* key);
+
+    // ── Writing sequences ─────────────────────────────────────────────────────
+
+    // Save (create or overwrite) a stored sequence on `wcbNumber`.
+    //
+    // `value` is the sequence body: commands separated by the board's delimiter
+    // (normally '^'), e.g. ";M1,1^;S5,<CA1021>". `***text` in a part is an inline
+    // comment, kept in storage and stripped at recall.
+    //
+    // Sent as a normal command, so it rides the library's automatic fragmentation
+    // (up to WCB_MGMT_MAX_COMMAND_LEN) and the firmware's `?SEQ,SAVE` parser, which
+    // deliberately does NOT split on the '^' characters inside the value. It is
+    // delivered with UNICAST semantics, so it applies to that board only rather than
+    // fanning out across the mesh.
+    //
+    // FIRE AND FORGET at the API level. There is no per-save reply packet — confirm
+    // it landed by watching the target's WCBNeighbor::seqHash change (WDP
+    // re-advertises within ~500 ms of the write) or by reading the value back with
+    // requestSequence(). The hash covers stored VALUES as well as names, so an
+    // in-place edit moves it too.
+    //
+    // Returns false if: not started, `wcbNumber` out of range, key empty / longer
+    // than WCB_SEQ_KEY_MAX / containing a comma (the firmware takes the key as
+    // everything before the first comma, so one would silently truncate it), value
+    // empty, or the assembled command exceeds what send() can fragment.
+    bool saveSequence(uint8_t wcbNumber, const char* key, const char* value);
+
+    // Delete one stored sequence from `wcbNumber` (the firmware's ?SEQ,CLEAR,<key>).
+    // Same fire-and-forget contract and same key validation as saveSequence().
+    bool deleteSequence(uint8_t wcbNumber, const char* key);
 
     // Auto-join (default ON): when this device decodes a WDP advert from a node
     // it isn't already peered with — a WCB OR a client device (mesh monitor, other
@@ -773,13 +1270,17 @@ public:
     // Note: enabling checksum reduces the usable command length from 200 to ~188 chars.
     void setChecksum(bool enabled);
 
-    // Set the ESP-NOW mesh channel this device expects the WCBs to be on (1–11).
+    // Set the ESP-NOW mesh channel this device expects the WCBs to be on
+    // (1..maxChannel(): 1-11 in the default region "01", up to 13 after setRegion()).
     // The ESP32 has one radio, so this device can only hear the mesh if it sits on
     // the same channel. Best called BEFORE begin() if your fleet runs on a
-    // non-default channel (changed via ?WCBCH / the Wizard). Calling it AFTER
-    // begin() also works when no SoftAP is active — it re-pins the radio live.
-    // With a SoftAP active (which owns the channel) begin() and update() instead
-    // WARN if the radio ends up on the wrong channel. Default: WCB_MESH_CHANNEL (1).
+    // non-default channel (changed via ?WCBCH / the Wizard) - and with channel sync,
+    // pass the channel onChannelMove() last persisted. Before begin() a channel up to
+    // 13 is accepted for a non-"01" region and re-checked by begin() against the
+    // region's real range (out of range: a warning, and WCB_MESH_CHANNEL instead).
+    // Calling it AFTER begin() also works when no SoftAP is active — it re-pins the
+    // radio live. With a SoftAP active (which owns the channel) begin() and update()
+    // instead WARN if the radio ends up on the wrong channel. Default: WCB_MESH_CHANNEL (1).
     void setMeshChannel(uint8_t channel);
 
     // ── Device identity (WDP discovery) ────────────────────────────────────
@@ -895,6 +1396,8 @@ private:
     // rather than a live bug. Left in so it stays unreachable.
     std::atomic<uint16_t> _seqCounter{0};  // monotonic per-COMMAND sequence number
     unsigned long _nextHeartbeatMs;  // millis() when the next heartbeat is due
+    uint8_t       _bootAnnouncesLeft  = 0;   // boot announces still to send (3 at begin())
+    unsigned long _nextBootAnnounceMs = 0;   // millis() when the next one is due
 
     // ETM timing — defaults match WCB firmware factory defaults.
     // Changing these here without matching changes on the WCBs will cause
@@ -908,6 +1411,176 @@ private:
     uint8_t       _meshChannel       = WCB_MESH_CHANNEL;  // expected ESP-NOW channel (1–13)
     uint8_t       _lastWarnedChannel = 0;                 // last off-channel value we warned about (0 = none)
     unsigned long _lastChannelWarnMs = 0;                 // millis() of the last mismatch warning (rate-limit)
+
+    // ── Transmit watchdog (setTxWatchdog) ────────────────────────────────────
+    // _txwdProofMs is written on the RX task and read on the loop task: a single
+    // aligned word, compared with rollover-safe subtraction. The adverts that answer
+    // a probe are read from _neighbors[].lastSeenMs the same way.
+    bool                   _txwdEnabled  = false;
+    uint32_t               _txwdProbeMs  = WCB_TXWD_PROBE_MS;
+    unsigned long          _txwdNextMs   = 0;   // next probe due
+    unsigned long          _txwdSentMs   = 0;   // the outstanding probe's send time (0 = none)
+    volatile unsigned long _txwdProofMs  = 0;   // RX task: an ACK arrived (the mesh hears us)
+    uint8_t                _txwdJudges   = 0;   // boards that could answer the outstanding probe
+    uint8_t                _txwdGood     = 0;   // answered probes in a row since a stall (WCB_TXWD_RECOVER)
+    unsigned long          _txwdRecoveredMs = 0;   // when the last stall ended (WCB_TXWD_RELAPSE_MS); 0 = none
+    uint8_t                _txwdMisses   = 0;   // unanswered probes in a row
+    uint8_t                _txwdLevel    = 0;   // 0 answered, 1 ESP-NOW restarted, 2 still unanswered
+    unsigned long          _txwdStallMs  = 0;   // when the first unanswered probe went out (0 = none)
+    uint32_t               _txwdProbes   = 0;
+    uint32_t               _txwdRestarts = 0;
+    volatile uint32_t      _txSendErrors = 0;   // every sender, both tasks
+    volatile uint8_t       _txWedge      = 0;   // debugTxWedge: 0 off, 1 until an ESP-NOW restart, 2 until reboot
+    WCBTxStallCallback     _txStallCb    = nullptr;
+
+    esp_err_t _espSend(const uint8_t* mac, const uint8_t* data, size_t len);   // EVERY send goes through here...
+    esp_err_t _espSendRaw(const uint8_t* mac, const uint8_t* data, size_t len); // ...and this, which channel sync
+                                                                                // uses off the home channel
+    void      _txWatchTick(unsigned long now);
+    uint8_t   _txJudges(unsigned long now) const;   // boards heard lately that have advertised before
+    void      _txWatchAnswered(unsigned long now);
+    void      _txWatchLevel(uint8_t level, unsigned long now);
+    void      _sendWdpSolicit();
+    void      _restartEspNow();
+
+    // ── Channel sync (1.19.0) ────────────────────────────────────────────────
+    // Threads: the RX task (ESP-NOW receive callback) only COPIES - a frame into
+    // _csRing, a presence stamp into _csHeardMs, a neighbor's CHAN facts into
+    // _csPeer - and reads _csOffHome. Everything else, every decision, send and
+    // print, runs on the loop task in _csTick() from update().
+    bool                   _csEnabled    = true;
+    bool                   _csRankSet    = false;   // false: 100 + device id
+    uint8_t                _csRank       = 0;
+    char                   _csRegion[3]  = "01";
+    uint8_t                _csMaxCh      = 11;      // the region's top channel (begin())
+    WCBChannelMoveCallback _csMoveCb     = nullptr;
+    unsigned long          _csBootMs     = 0;       // begin(): the search's boot grace runs from here
+
+    // Presence: millis() a device was last heard by any frame except a channel-sync
+    // one (a visiting prober is not a member of this channel's group). One aligned
+    // word per slot, written on the RX task, read on the loop task. Reset when this
+    // device changes channel: what it heard was heard on the old one.
+    volatile unsigned long _csHeardMs[WCB_MAX_BOARDS] = {};
+    // Each neighbor's CHAN TLV, from its latest advert. Guarded by _csMux (RX writes, loop reads).
+    struct CsPeer { bool has; chansync::ChanFacts f; };
+    CsPeer                 _csPeer[WCB_MAX_BOARDS] = {};
+    mutable portMUX_TYPE   _csMux = portMUX_INITIALIZER_UNLOCKED;   // mutable: the const key readers take it
+
+    // RX -> loop hand-off ring for packet types 25-27, guarded by _csMux.
+    struct CsFrame { uint8_t type; uint8_t sender; uint8_t data[16]; unsigned long rxMs; };
+    static constexpr uint8_t CS_RING = 8;
+    CsFrame                _csRing[CS_RING];
+    uint8_t                _csHead = 0, _csTail = 0;
+
+    // The radio is on another channel (a search visit or a pull): the RX task drops
+    // everything but a REPLY, and _espSend() refuses every frame but a channel-sync one.
+    // Set just before the radio leaves, cleared once it is back: a frame heard at home
+    // while a search is merely under way is still home's (a MOVE is held, below).
+    volatile bool          _csOffHome    = false;
+    volatile unsigned long _csBusyMs     = 0;       // last command / raw packet in or out (WCB_CHSYNC_QUIET_MS)
+    volatile unsigned long _csRawRxMs    = 0;       // last raw packet in (OTA, config pull): a live switch waits for it
+
+    // Never missed (CHANNEL_SYNC.md §4): ids that advertised TEMPORARY or rank 255. Sticky,
+    // and in NVS ("wcb_peers"/"csnever"), because the neighbor record that says so ages out
+    // exactly when the device is gone - and is not there at all after a reboot. RX task sets
+    // and clears bits (a reassigned id that advertises a real rank clears its bit); the
+    // loop task saves it when _csNeverMissDirty.
+    volatile uint32_t      _csNeverMiss      = 0;
+    volatile bool          _csNeverMissDirty = false;
+    bool                   _csBootSolicited  = false;   // the one WDP SOLICIT after begin() went out
+
+    // A pending switch: a MOVE this device accepted, or announced itself.
+    bool          _csMovePending = false;
+    uint8_t       _csMoveCh      = 0;
+    unsigned long _csDeferSinceMs = 0;      // the switch waits for a session it would cut (0 = not waiting)
+    // The host took a move (onChannelMove returned true) and has not restarted yet: this
+    // device is leaving. No search, no new move, no operator move until it has.
+    uint8_t       _csHostMoveCh   = 0;
+    unsigned long _csHostMoveMs   = 0;
+    unsigned long _csHostWarnMs   = 0;
+    // A MOVE heard at home while a search was under way: judged once the search is over.
+    bool          _csHeldValid    = false;
+    CsFrame       _csHeld;
+    unsigned long _csMoveAtMs    = 0;       // when to switch
+    // MOVE frames this device is sending (an announce at home, or a pull abroad).
+    uint8_t       _csAnnLeft     = 0;
+    unsigned long _csAnnNextMs   = 0;
+    uint16_t      _csAnnGapMs    = 0;
+    uint16_t      _csAnnId       = 0;
+    uint8_t       _csAnnCh       = 0;       // the channel the frames move the mesh to
+    uint8_t       _csAnnFlags    = 0;
+    unsigned long _csAnnSwitchMs = 0;       // the switch time the frames count down to
+    // First-frame-only: the last move acted on (or refused).
+    uint8_t       _csSeenSender  = 0;
+    uint16_t      _csSeenMoveId  = 0;
+    unsigned long _csSeenMs      = 0;
+    // A REPLY owed to a PROBE, sent after this device's jitter.
+    bool          _csReplyPending = false;
+    uint16_t      _csReplyNonce   = 0;
+    uint8_t       _csReplyProber  = 0;      // left out of the REPLY's best: a visitor is not this group's member
+    unsigned long _csReplyDueMs   = 0;
+
+    // Search.
+    enum : uint8_t { CS_SEARCH_IDLE = 0, CS_SEARCH_VISIT, CS_SEARCH_PULL };
+    uint8_t       _csSearch      = CS_SEARCH_IDLE;
+    uint8_t       _csHomeCh      = 0;
+    uint16_t      _csNonce       = 0;
+    uint8_t       _csVisitCh     = 0;       // channel being visited / pulled (0 = about to pick the next)
+    unsigned long _csDwellEndMs  = 0;
+    chansync::Key _csFound[chansync::MAX_CHANNEL_CAP + 1];
+    uint8_t       _csPullMask[chansync::MAX_CHANNEL_CAP + 1] = {};
+    bool          _csSearchNowReq = false;  // chanSyncSearchNow(): run one when quiet...
+    unsigned long _csSearchNowMs  = 0;      // ...asked at this time; given up after MOVE_DEFER_MAX_MS of no quiet
+    // The attempt schedule (chansync::searchAttemptOffsetMs), as the WCB firmware keeps it
+    // (WCB_ChanSync.cpp evaluateTrigger): attempt 0 TRIGGER_STABLE_MS after the condition
+    // began, each next one its offset GAP after the one before STARTED - so attempts held
+    // up (a station on the AP, a busy device) never run back to back once free - and a
+    // condition that clears and returns within WCB_CHSYNC_TRIGGER_RESET_MS carries on the
+    // schedule it had, so a member that flaps cannot restart seven attempts every cycle.
+    unsigned long _csTrigSinceMs = 0;       // the search condition has held since (0 = not holding)
+    bool          _csSched       = false;   // a schedule is under way
+    uint8_t       _csAttempt     = 0;       // next attempt; SEARCH_ATTEMPTS = done until re-armed
+    unsigned long _csNextDueMs   = 0;       // when attempt _csAttempt may start
+    unsigned long _csClearedMs   = 0;       // the condition cleared at (with a schedule under way; 0 = holding)
+    bool          _csGaveUpSaid  = false;
+    unsigned long _csLastEvalMs  = 0;
+    uint32_t      _csSearches    = 0;
+
+    void          _csReset();                         // begin(): fresh state
+    void          _csTick(unsigned long now);         // update(): the whole state machine
+    void          _csRxFrame(uint8_t type, uint8_t sender, const char* payload);   // RX task: copy only
+    bool          _csPop(CsFrame& out);
+    void          _csHandleFrame(const CsFrame& f, unsigned long now);
+    void          _csHandleMove(const CsFrame& f, unsigned long now);
+    chansync::Key _csSelfKey() const;
+    chansync::Key _csKeyOf(uint8_t id) const;          // a neighbor's key: its TLV, else derived
+    bool          _csHeard(uint8_t id, unsigned long now) const;
+    chansync::Key _csBestPresent(unsigned long now, uint8_t exclude = 0) const;
+    bool          _csMemberMissing(unsigned long now, uint8_t* who = nullptr) const;
+    bool          _csCanHop(const char** why = nullptr) const;
+    bool          _csQuiet(unsigned long now, const char** why = nullptr);
+    bool          _csSoftApUp() const;
+    bool          _csIfaceUp(const char** why = nullptr) const;   // a SoftAP up or the STA associated
+    bool          _csMoveBusy(unsigned long now, const char** why = nullptr);   // a live switch would cut it
+    bool          _csViewSettled(unsigned long now) const;          // neighbors' CHAN facts have had time to land
+    void          _csResetTrigger();
+    void          _csEndSearch(unsigned long now);     // idle again; a MOVE held meanwhile is judged
+    void          _csSaveNeverMiss();
+    void          _csLoadNeverMiss();
+    bool          _csSetRadio(uint8_t ch);             // esp_wifi_set_channel, logged on failure
+    void          _csStartSearch(unsigned long now, bool manual, uint8_t missingId);
+    void          _csSearchStep(unsigned long now);
+    void          _csSearchDone(unsigned long now);
+    void          _csGoHome();
+    void          _csStartFrames(uint8_t toCh, uint8_t flags, uint8_t repeats, uint16_t gapMs,
+                                 uint16_t countdownMs, unsigned long now);
+    void          _csSendMoveFrame(unsigned long now);
+    void          _csSendFrame(uint8_t type, const uint8_t* payload, int len);
+    void          _csApplyMove(uint8_t ch, unsigned long now);
+    void          _csArrived(uint8_t ch, unsigned long now);   // this device is now on ch for good
+    void          _csNoteBusy() { unsigned long t = millis(); _csBusyMs = t ? t : 1; }
+    void          _csApplyRegion();                    // after WiFi init, before the channel is set
+    uint8_t       _csReadMaxCh() const;
 
     // ── WDP device-identity advert ───────────────────────────────────────────
     // Set via setIdentity(); broadcast on the mesh as WCB_PACKET_WDP so WCBs
@@ -1038,6 +1711,7 @@ private:
 
     // Build and broadcast a HEARTBEAT packet so all WCBs know this device is alive.
     void _sendHeartbeat();
+    void _sendBootAnnounce();   // clears this device's duplicate ring on every WCB that hears it
 
     // Compare the radio's current channel to _meshChannel; emit a rate-limited
     // warning if they differ (a hosted SoftAP can move the radio off the mesh).
@@ -1127,7 +1801,7 @@ private:
 
     // Is slot `p` still counting on board `boardIdx` (0-based) to ACK? This is
     // the SAME predicate that decided who got credited `sent`, which is what
-    // keeps ackd + failed + noSlot <= sent true. An ensured slot carries an
+    // keeps ackd + failed + unguaranteed <= sent true. An ensured slot carries an
     // explicit expected[] set; a tracked best-effort unicast implicitly expects
     // only its own target. A board given up on has expected[] cleared, so it
     // answers false — that is what stops a late ACK counting after `failed`.
@@ -1165,6 +1839,93 @@ private:
     // Called each update(); fires onNeighbor(valid=false) on expiry. Also drops
     // (deregisters) an auto-joined peer that has aged out.
     void _ageNeighbors(unsigned long now);
+
+    // ── Stored-sequence inventory request state ───────────────────────────────
+    // The reassembly buffer is ~3 KB, so it is heap-allocated only while a request
+    // is in flight and freed the moment the result is delivered or abandoned — a
+    // library this widely included shouldn't cost every sketch 3 KB of BSS for a
+    // feature most don't use.
+    WCBSequenceNamesCallback _seqNamesCallback = nullptr;
+    WCBSequenceValueCallback _seqValueCallback = nullptr;
+    bool          _seqPending     = false;   // a request is awaiting its reply
+    // Which reply this slot is waiting for — WCB_PACKET_SEQ_FRAG (names) or
+    // WCB_PACKET_SEQVAL_FRAG (one value). Both kinds share one buffer and one
+    // in-flight slot, so a stray frag of the other kind is ignored rather than
+    // corrupting the reassembly.
+    uint8_t       _seqWantFrag    = 0;
+    char          _seqReqKey[16]  = {0};     // key asked for (SEQVAL only), echoed to the callback
+    uint8_t       _seqTargetWCB   = 0;       // board we asked
+    uint16_t      _seqSessionId   = 0;       // session of the frags being reassembled (0 = none yet)
+    uint8_t       _seqTotalChunks = 0;
+    uint16_t      _seqReceivedMask = 0;      // bit i = chunk i in hand
+    // ── Inbound MGMT-fragment reassembly (see _maybeHandleMgmtFrag) ──────────
+    // send() already fragments a command longer than one packet automatically
+    // (it falls through to _sendFragmented), but until now NOTHING in this
+    // library could put one back together — only the WCB firmware could. That
+    // made oversized traffic one-directional: client -> WCB worked, client ->
+    // client silently delivered nothing. These reassemble it, so send() is
+    // symmetric between any two peers.
+    //
+    // Static, not heap: fragments arrive on the ESP-NOW receive callback, and
+    // allocating there is exactly the class of work this library keeps off that
+    // path. 2.9 KB of BSS buys an allocation-free receive.
+    char          _mgmtBuf[WCB_MGMT_MAX_CHUNKS * WCB_MGMT_CHUNK_LEN + 1] = {0};
+    uint16_t      _mgmtMask       = 0;       // bit i = chunk i received
+    uint16_t      _mgmtSession    = 0xFFFF;  // 0xFFFF = no session in progress
+    uint8_t       _mgmtSender     = 0;
+    uint8_t       _mgmtTotal      = 0;
+    size_t        _mgmtLastLen    = 0;       // payload length of the FINAL chunk
+    unsigned long _mgmtDeadline   = 0;
+    // The sender re-broadcasts every chunk across 2-3 passes, so the complete
+    // set arrives more than once. Remember what we just delivered and drop the
+    // repeats, or one send() would fire the command callback three times.
+    uint16_t      _mgmtDoneSession = 0xFFFF;
+    uint8_t       _mgmtDoneSender  = 0;
+    bool _maybeHandleMgmtFrag(const uint8_t* mac, const uint8_t* data, int len);
+
+    char*         _seqChunks      = nullptr; // [WCB_SEQ_MAX_CHUNKS][WCB_SEQ_PAYLOAD_SIZE+1], heap
+    unsigned long _seqDeadlineMs  = 0;       // abandon the request at this time (a value; page 0 of the names)
+    volatile bool _seqComplete    = false;   // set on the RX task, consumed by update()
+    // Names in pages (WCB_SeqNamesWire.h). _seqFragType is the type of the session being
+    // reassembled (14 the whole list, 29 a page, 16 a value), adopted with its first frag.
+    // _seqDoneSession is the page just taken, whose second pass is dropped. The joined list
+    // grows in _seqNames (heap, sized at page 0) and goes to the callback once.
+    uint8_t                _seqFragType    = 0;
+    uint16_t               _seqDoneSession = 0;
+    seqn::Assembly         _seqAsm;
+    char*                  _seqNames       = nullptr;
+    size_t                 _seqNamesCap    = 0;
+    uint8_t                _seqTries       = 0;   // requests of the page asked for
+    uint8_t                _seqRestarts    = 0;   // the list changed mid-pull
+    unsigned long          _seqStartMs     = 0;
+    unsigned long          _seqAskedMs     = 0;
+    volatile unsigned long _seqHeardMs     = 0;   // last frag taken (RX task)
+    void _seqSendNames(unsigned page, bool withOld);
+    void _seqRearm(uint16_t doneSession);
+    void _seqNamesPage(const String& full, unsigned long now);
+    // One value in parts (1.20.0, WCB_ResultWire.h): _seqNames holds the joined reply, "<key>,OK,<value>",
+    // sized at part 0. _seqValPaging: a part frag was heard - the WCB pages, so a lost part is asked again.
+    rparts::Assembly       _seqValAsm;
+    volatile bool          _seqValPaging   = false;
+    void _seqSendValue(unsigned part, bool withOld);
+    void _seqValuePart(const String& full);
+    // The RX task writes into _seqChunks while the LOOP task frees it on delivery
+    // or timeout — a use-after-free window without this. Same pattern as _bulkMux:
+    // the guarded regions are tiny (a bounds check + one 183-byte memcpy on RX, a
+    // pointer swap on loop), never the String building or the user callback.
+    portMUX_TYPE  _seqMux = portMUX_INITIALIZER_UNLOCKED;
+
+    // Try to consume a non-252-byte packet as a SEQ_FRAG. Returns true if it was
+    // one (and thus must NOT also go to the raw-packet hook). Runs on the WiFi
+    // task: it only memcpys into the buffer and sets _seqComplete — the callback
+    // itself fires from _seqTick() on the loop task.
+    bool _maybeHandleSeqFrag(const uint8_t* data, int len);
+
+    // Deliver a completed inventory / abandon a timed-out request. Loop task.
+    void _seqTick(unsigned long now);
+
+    // Free the reassembly buffer and clear the in-flight state.
+    void _seqReset();
 
     // Register a regular WCB learned via WDP as an ESP-NOW peer, live, and
     // persist it. Derived MAC, idempotent, guarded against self / the special

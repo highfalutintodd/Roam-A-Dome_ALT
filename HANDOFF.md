@@ -440,3 +440,66 @@ down; a USB isolator would remove the class entirely.
 by the parked-hold (session ends parked at 205° with rej ticking 1/s — by
 design; the 2026-08-20 late-evening move-start fix owns the next move's
 anchor).
+
+---
+
+## 2026-12-12: unpushed commit pushed
+
+`62706c8` (the 2026-08-20 single-pulse PWM fix) pushed to GitHub (Droid Bench job
+`01-backup-unpushed-work`). `main` and `origin/main` now match. Next: Droid Bench job
+`07-roam-wcbclient-bench` (WCBClient bump and the overdue bench check).
+
+---
+
+## 2026-12-30: WCB_Client 1.13.0 -> 1.20.0, the dome follows a channel move (2.1.0)
+
+Vendored the 1.20.0 copy Uppity runs since 4.0.0-beta.4 (Uppity `4762a2c`, upstream `499fe6a`)
+with its one patch (no flash writes from `update()`); `libs/WCB_Client/VENDORED.md`. `WcbLink`:
+`setAutoJoin(false)` before `begin()`, channel-sync rank 255 (follows, never leads), transmit
+watchdog on. No SoftAP on the RaD, so `onChannelMove` returns false and the library switches the
+radio live; the main loop saves the channel as `#DPWCBCH` once the dome is still. A stranded dome
+searches after 2 min hearing nobody, motors idle (`src/MeshStray.h`, 6 new host tests). BEHAVIOR D19,
+COMMANDS (`#DPWCBCH`, `MeshChannel=` in `#DPSTATS`). Firmware 2.1.0.
+
+101 host tests; display 981,323 B, compact 973,851 B. Compiled only. Bench card
+`docs/BENCH-WCB-CLIENT-1-20.md`, Droid Bench jobs `2026-12-30-roam-wcb-1-20-bench` (replaces
+`07-roam-wcbclient-bench`; also re-checks the Aug 20 fixes) then three short channel-move jobs.
+
+Note: 1.20.0 still restores learned peers that 1.13.0 (auto-join on by default) may have saved in
+NVS namespace `wcb_peers`; with qty 3 and three WCBs there should be none.
+
+---
+
+## 2026-12-30 (evening): 2.1.0 on the droid, Part 1 bench PASS
+
+Droid Bench job `2026-12-30-roam-wcb-1-20-bench`, all 10 steps passed (details in
+`docs/BENCH-WCB-CLIENT-1-20.md` Results). Settings survived the flash; Sabé moves the dome over
+the mesh; three full-speed sequences (TX off, after a 1 min park, TX on untouched) all clean with
+no `[MAN]`, no cancel/timeout, every leg the short way, so the 2026-08-20 phantom-manual and
+move-start anchor fixes are confirmed on the droid. Stick drive smooth. Sabé's E-STOP stopped
+the dome over the mesh and `:DPH` released and homed. Counters clean (`InvalidLines=0`,
+`SensorJumps=0`, `MeshDropped=0`). Next: the three channel-move jobs (Parts 2-4). 2.1.0 is still
+uncommitted.
+
+---
+
+## 2026-12-30 (evening): Part 2 PASS, periscope moved the mesh to channel 6
+
+Droid Bench job `2026-12-30-roam-channel-move-out`: `#PMESHMOVE6` -> `MESH on channel 6 with the
+mesh; nothing was restarted`, saved. Details in `docs/BENCH-WCB-CLIENT-1-20.md` Results. Todd's
+rule: the dome must not turn while the periscope USB is plugged in; added an unplug step to
+`2026-12-30-roam-channel-move-back` before the Sabé dome move. The droid is split right now
+(periscope + dome on 6, WCBs + Sabé on 1). Next: `2026-12-30-roam-channel-check` (Part 3), then
+move-back (Part 4).
+
+---
+
+## 2026-12-30 (evening): Parts 3-4 PASS, 2.1.0 bench complete
+
+`2026-12-30-roam-channel-check`: the dome followed the periscope to channel 6, saved
+`#DPWCBCH=6`, and booted back onto 6 after `#DPRESTART`. `2026-12-30-roam-channel-move-back`:
+`#PMESHMOVE1`, the dome followed back at once, Sabé and WCB1/WCB2 rejoined within ~25 s (WCB3 off
+for the session), Sabé moved the dome with the periscope USB unplugged. Details in
+`docs/BENCH-WCB-CLIENT-1-20.md` Results. Boot showed `restored 1 learned peer(s)` (WCB5, the
+periscope, left over from 1.13.0's auto-join, as the note above predicted): harmless, left alone.
+Whole droid on channel 1. Next: commit 2.1.0 and push (Droid Bench `2026-12-30-roam-commit-2-1-0`).
