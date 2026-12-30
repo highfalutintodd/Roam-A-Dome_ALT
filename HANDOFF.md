@@ -503,3 +503,13 @@ for the session), Sabé moved the dome with the periscope USB unplugged. Details
 `docs/BENCH-WCB-CLIENT-1-20.md` Results. Boot showed `restored 1 learned peer(s)` (WCB5, the
 periscope, left over from 1.13.0's auto-join, as the note above predicted): harmless, left alone.
 Whole droid on channel 1. Next: commit 2.1.0 and push (Droid Bench `2026-12-30-roam-commit-2-1-0`).
+
+---
+
+## 2026-12-30 (evening): 2.1.0 released
+
+2.1.0 committed and pushed (`93e9780`, Droid Bench `2026-12-30-roam-commit-2-1-0` done). README
+brought up to date for it (channel following, manual-input filter, settings carry over from 2.0.0,
+`#DPWCBQTY` now matters because auto-join is off). Tagged `v2.1.0` and published as the latest
+GitHub release with full flash images for both boards, built from a clean export of `93e9780`
+(101 host tests; display 981,323 B, compact 973,851 B). Only the display board was benched.

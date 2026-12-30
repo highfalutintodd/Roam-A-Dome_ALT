@@ -24,9 +24,17 @@ position sensor ring to know exactly where the dome is pointing.
   first-class peer via [WCBClient](https://github.com/greghulette/WCBClient) — dome
   commands arrive over the air from Sabé or any WCB node, with the wired serial port
   retained as a hot fallback. Fleet-wide `?STOP` e-stop is honored instantly.
+- **Follows the mesh when it changes channel.** If the mesh moves to another WiFi
+  channel, the dome goes with it live, with no restart, and remembers the new channel
+  once the dome is still. It only ever follows; it never starts a move.
 - **Smarter position sensing.** Readings from the sensor ring pass through a
   validation pipeline — circular median filtering, physical-plausibility checks, and
   connection health monitoring — so the dome always acts on positions it can trust.
+  A reading the motor could not physically have produced is rejected, and a dome that
+  starts hunting around its target settles instead of swinging back and forth.
+- **Noise-proof manual input.** The PWM stick input has to look like a real, steady
+  R/C signal before it counts, so motor noise can't fake a stick movement and cancel
+  a sequence.
 - **Precise sequence timing.** A new non-blocking sequence engine with millisecond
   waits, inclusive random ranges (`:DPWR10,20`), and a new random-millisecond wait
   (`:DPWMR`), engineered so timing stays exact no matter what else is happening on
@@ -62,6 +70,7 @@ over the original — lives in [BEHAVIOR.md](BEHAVIOR.md).
 | `COMMANDS.md` | complete command reference — syntax, ranges, defaults |
 | `BEHAVIOR.md` | the observable contract the firmware is built and tested against |
 | `tools/` | `capture_config.py` — capture/replay controller settings over USB |
+| `docs/BENCH-WCB-CLIENT-1-20.md` | bench card and results for 2.1.0 |
 | `docs/reference/` | machine-readable command library used for conformance testing |
 | `legacy/` | the original firmware, kept intact as reference ([docs](legacy/README.md)) |
 | `Mounts/`, `images/` | sensor-ring mounting hardware (CAD/STL) and images from upstream |
@@ -100,7 +109,7 @@ from the [latest release](../../releases/latest) and flash it with
 [esptool](https://github.com/espressif/esptool) (adjust the port for your machine):
 
 ```bash
-esptool.py --port /dev/cu.usbmodem1101 write_flash 0x0 rad-display-2.0.0.bin
+esptool.py --port /dev/cu.usbmodem1101 write_flash 0x0 rad-display-2.1.0.bin
 ```
 
 These are complete flash images — bootloader, partition table and firmware — so
@@ -123,9 +132,14 @@ Mesh passwords are deliberately never included in a capture — re-send
 
 To upgrade later **without** disturbing your settings, build from source and use
 `arduino-cli ... --upload`, which writes only the application partition and
-leaves NVS alone. Settings also carry across firmware versions on their own,
-except when the settings schema changes — then the firmware falls back to
-defaults and says `(fresh defaults)` in the boot banner.
+leaves NVS alone. Settings saved by 2.0.0 carry over to 2.1.0 on their own. If
+the firmware ever can't read what is stored, it falls back to defaults and says
+`(fresh defaults)` in the boot banner.
+
+**Upgrading from 2.0.0 with a mesh:** the dome no longer adds unknown devices to
+its peer list by itself. It talks to WCBs 1 through `#DPWCBQTY` (default 3) plus
+Sabé, so if you run more than three WCBs, set `#DPWCBQTY<n>` and then
+`#DPRESTART`.
 
 ## Building from source
 
@@ -141,8 +155,8 @@ reproducible. Swap in `--profile rad-compact` for the compact controller, and ad
 
 ## Testing
 
-The parser, sequencer, sensor validation, and circular math are plain C++ with no
-Arduino dependencies and run natively:
+The parser, sequencer, motion controller, sensor validation, manual-input filter, and
+circular math are plain C++ with no Arduino dependencies and run natively:
 
 ```bash
 make -C RadFirmware/test/native test
@@ -153,7 +167,8 @@ make -C RadFirmware/test/native test
 1. Flash the firmware (see **Installing**), then open a serial monitor at 115200 baud.
 2. Point the dome forward and set home: `#DPHOMEPOS`
 3. Try a move: `:DPA90` — then `:DPA0` to come back.
-4. Join the mesh: `#DPWCBPW<your mesh password>` then `#DPRESTART`
+4. Join the mesh: `#DPWCBPW<your mesh password>` then `#DPRESTART` (if you don't
+   have three WCBs, set `#DPWCBQTY<n>` first)
 5. Turn on idle dome motion: `#DPAUTO1` — deliberately **not** remembered across
    reboots, so the droid never powers up and starts moving on its own.
 
@@ -161,6 +176,8 @@ make -C RadFirmware/test/native test
 `#DPSTATS` show what the firmware is seeing.
 
 ## Status
+
+**Current release: [v2.1.0](../../releases/tag/v2.1.0)** (December 30, 2026).
 
 Built in phases — each phase left the droid fully functional:
 
@@ -174,9 +191,15 @@ Built in phases — each phase left the droid fully functional:
 
 Field-verified on a live droid: manual passthrough, targeted moves, sequences,
 idle automation, home seek, position reporting, mesh join and e-stop, and the
-position display. Still to be exercised on-droid: on-device stored sequences
-(`#DPS<n>` / `:DPS<n>`) and the digital output pins (`:DPT`/`:DPP`), both
-covered by host tests. `#DPSETUP` auto-calibration, the VT100 joystick, the WiFi
+position display. The 2.1.0 bench run, on the display controller, added full-speed
+sequences with the transmitter on and off, and following a mesh channel move there
+and back ([results](docs/BENCH-WCB-CLIENT-1-20.md)).
+
+Still to be exercised on-droid: on-device stored sequences (`#DPS<n>` / `:DPS<n>`)
+and the digital output pins (`:DPT`/`:DPP`), both covered by host tests; a channel
+move started by the WCBs themselves (needs WCB firmware 7.1 or newer); the dome's
+search for a mesh it has lost; and the radio's automatic restart when the WCBs stop
+answering. `#DPSETUP` auto-calibration, the VT100 joystick, the WiFi
 web UI, the rotary menu system, and the SMQ droid remote are deliberately not
 carried over — see [BEHAVIOR.md](BEHAVIOR.md) §4 and §8.
 
